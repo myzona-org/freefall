@@ -1,8 +1,10 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
+import time
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -385,6 +387,13 @@ RECOVERY_HINTS = {
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
+# How long a Space, Return or spaced text that would ask only because the
+# focused element is unknown waits for the client's report of it (brain
+# `_with_fresh_focus`). The Mac client reads focus every 0.5 s and the brain
+# counts a report FOCUS_REPORT_LAG_S after the last focus-moving line ran, so
+# a report that is coming arrives inside this; past it the line asks as before.
+FRESH_FOCUS_WAIT_S = 2.5
+FRESH_FOCUS_POLL_S = 0.05
 
 
 def _cmd_serial(cmd_id) -> int:
@@ -500,6 +509,32 @@ class SessionBrain(Brain):
         if context:
             el["dialog"] = context
         return el
+
+    def focus_names_key_app(self):
+        """The client's focus report describes the app keys go to. It reads
+        the target app's focus when the session has one (Private mode), else
+        the frontmost app's; in Background mode without a target, keys go to
+        the app last opened or clicked, which may be behind. The client sets
+        `frontmost_bundle` only when the app in front is the one its keys go
+        to, so without a target that is the proof."""
+        s = self.executor.s
+        return bool(s.target_app) or isinstance(s.state.get("frontmost_bundle"), str)
+
+    async def fresh_focus(self):
+        """`client_focus()` once a report read after the last line this
+        session sent counts, waited for up to FRESH_FOCUS_WAIT_S; None when
+        none came in time, the run stopped meanwhile, or the report cannot
+        be about the app keys go to (`focus_names_key_app`)."""
+        deadline = time.monotonic() + FRESH_FOCUS_WAIT_S
+        while True:
+            if self._stopping():
+                return None
+            focus = self.client_focus()
+            if focus is not None:
+                return focus if self.focus_names_key_app() else None
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(FRESH_FOCUS_POLL_S)
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):

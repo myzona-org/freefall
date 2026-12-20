@@ -34,6 +34,7 @@ from ..commands import (
     Command,
     LineParser,
     Rejected,
+    command_element,
     coordinate_space,
     element_name,
     element_describe,
@@ -50,9 +51,11 @@ from ..safety.gate import (
     CHORD_MODIFIERS,
     FOCUS_KEYS,
     MODIFIER_KEYS,
+    UNKNOWN_FOCUS,
     SafetyGate,
     Verdict,
     leaves_field_at,
+    presses_focus,
 )
 from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
@@ -876,6 +879,39 @@ class Brain:
         (client.state `ax_focus`), as an element dict; None here."""
         return None
 
+    async def fresh_focus(self) -> dict | None:
+        """The client's focus report read after the lines before this one
+        ran, waited for briefly (the server brain); None here: the CLI
+        brain has no client report."""
+        return None
+
+    async def _with_fresh_focus(self, cmd: Command, frame: Frame, assessed: Verdict, plan: dict | None) -> Verdict:
+        """Lines are assessed as they stream, before the lines before them
+        run. A Space, Return or spaced text after a line that moved focus
+        (`press cmd+l`, a click, a `type`) is then assessed with no focused
+        element, and asks for that reason alone (UNKNOWN_FOCUS). This runs in
+        command order, after those lines ran: it waits for the client's
+        report of what has focus now and, with one, assesses the line again
+        with that element as its target, through every gate rule. Chrome's
+        address bar after `press cmd+l` then runs (a search or address
+        field's Return only loads or searches); a chat composer, a text area
+        in a browser or mail app, a Send or Delete button still ask, and a
+        field inside a dialog is never read this way. Any other verdict, and
+        one with a risk score at or over the threshold, is kept as it is."""
+        if assessed.action != "confirm" or assessed.reason != UNKNOWN_FOCUS:
+            return assessed
+        if assessed.risk is None or assessed.risk >= self.gate.threshold:
+            return assessed
+        if not presses_focus(cmd) or command_element(cmd) or self._stopping():
+            return assessed
+        focus = await self.fresh_focus()
+        if focus is None or focus.get("dialog") or self._stopping():
+            return assessed
+        self._log("focus_recheck", line=cmd.raw, focus=element_describe(focus))
+        context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+        keywords = {**(plan or {}), "targets": [focus]}
+        return await self.gate.assess(cmd, frame, context, allow_fast=False, **keywords)
+
     def _note_focus_moved(self) -> None:
         """A line that may have moved keyboard focus just ran: older focus
         reports from the client no longer count."""
@@ -1398,7 +1434,8 @@ class Brain:
                 f"{cmd.as_written} refused: move the pointer to the start point first (move X Y), then hold mouse."
             )
         else:
-            verdict = await self._finalize(cmd, await assessment)
+            assessed = await self._with_fresh_focus(cmd, frame, await assessment, plan)
+            verdict = await self._finalize(cmd, assessed)
         timing.extra["verdict"] = verdict.action
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
