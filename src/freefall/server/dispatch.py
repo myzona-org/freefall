@@ -1,8 +1,11 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
+import sys
+import time
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -13,10 +16,20 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    parse_line,
+    short_line,
+)
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
+from ..redact import redact
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
 
@@ -382,9 +395,23 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    # The Mac client's Background fallback posts events to the app's process
+    # and now waits for an effect (focus, text, selection, window or screen
+    # change); none means the app ignored them, so the line did not happen.
+    "no_effect": "the app did not react to it: Background mode posts events to the app's process, and some "
+    "apps (Chromium browsers among them) ignore those. Do not repeat the same line. Try another way: open a "
+    'page with open "https://...", act on an element by its number (press #N, type #N), or type into the field '
+    "that already has focus; if nothing else works, tell the user with say that this step needs Drive mode.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
+# How long a Space, Return or spaced text that would ask only because the
+# focused element is unknown waits for the client's report of it (brain
+# `_with_fresh_focus`). The Mac client reads focus every 0.5 s and the brain
+# counts a report FOCUS_REPORT_LAG_S after the last focus-moving line ran, so
+# a report that is coming arrives inside this; past it the line asks as before.
+FRESH_FOCUS_WAIT_S = 2.5
+FRESH_FOCUS_POLL_S = 0.05
 
 
 def _cmd_serial(cmd_id) -> int:
@@ -392,6 +419,28 @@ def _cmd_serial(cmd_id) -> int:
     if isinstance(cmd_id, str) and cmd_id.startswith("c_") and cmd_id[2:].isdigit() and len(cmd_id) <= 24:
         return int(cmd_id[2:])
     return 0
+
+
+# The reason part of a refusal note: room for the line before it inside the
+# session's 300-character note cap, keys scrubbed like other error text.
+REFUSAL_REASON_CHARS = 160
+
+
+def refusal_note(cmd, why) -> str:
+    """`press return did not run: the focused element is unknown (not
+    confirmed)`: the refused line (short_line: a long typed payload is
+    summarised) and the gate's or the client's reason, for brain.log, the
+    task's notes and the stopped note."""
+    reason = " ".join(redact(str(why or "refused")).split())
+    if len(reason) > REFUSAL_REASON_CHARS:
+        reason = reason[: REFUSAL_REASON_CHARS - 1] + "…"
+    return f"{short_line(cmd)} did not run: {reason}"
+
+
+def log(line: str) -> None:
+    """One line on stderr: the app keeps the brain's stderr as brain.log
+    (the same as session.log; session imports this module)."""
+    print(line, file=sys.stderr, flush=True)
 
 
 def recoverable(error, mode):
@@ -501,6 +550,32 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
+    def focus_names_key_app(self):
+        """The client's focus report describes the app keys go to. It reads
+        the target app's focus when the session has one (Private mode), else
+        the frontmost app's; in Background mode without a target, keys go to
+        the app last opened or clicked, which may be behind. The client sets
+        `frontmost_bundle` only when the app in front is the one its keys go
+        to, so without a target that is the proof."""
+        s = self.executor.s
+        return bool(s.target_app) or isinstance(s.state.get("frontmost_bundle"), str)
+
+    async def fresh_focus(self):
+        """`client_focus()` once a report read after the last line this
+        session sent counts, waited for up to FRESH_FOCUS_WAIT_S; None when
+        none came in time, the run stopped meanwhile, or the report cannot
+        be about the app keys go to (`focus_names_key_app`)."""
+        deadline = time.monotonic() + FRESH_FOCUS_WAIT_S
+        while True:
+            if self._stopping():
+                return None
+            focus = self.client_focus()
+            if focus is not None:
+                return focus if self.focus_names_key_app() else None
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(FRESH_FOCUS_POLL_S)
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
@@ -560,6 +635,12 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
+            # The refused line and why, in brain.log and in the task's notes
+            # (History): a task that stopped said only "command failed or
+            # denied", and the line that stopped it had no row anywhere
+            # (public #928, #1297, #2018).
+            refused = refusal_note(cmd, error or timing.extra.get("reason"))
+            log(f"{s.cmd_id} {refused}")
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
@@ -568,8 +649,12 @@ class SessionBrain(Brain):
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
+                if s.current is not None:
+                    s.tasks.note(refused, s.current)
+                    await s.publish_tasks()
             else:
-                self.killswitch.trigger("command failed or denied")
+                # The task ends here; the stopped note names the line and the reason.
+                self.killswitch.trigger(refused)
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
@@ -608,7 +693,7 @@ class SessionBrain(Brain):
             self._recoveries += 1
             self.feedback.append(why)
         else:
-            self.killswitch.trigger("command failed or denied")
+            self.killswitch.trigger(refusal_note(cmd, "too long for Windows Drive"))
         return True
 
     async def report(self, timing):

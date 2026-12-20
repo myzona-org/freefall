@@ -206,6 +206,19 @@ public final class Executor {
     /// falling back to key events (which would otherwise insert a duplicate copy).
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Background fallback (events posted to the app's process): how long a
+    /// click, keys or text get to show an effect before the command fails
+    /// with `no_effect` (EffectProbe.swift). Frames come at most 4 a second,
+    /// so this spans a few of them.
+    public var effectWait: Double = 0.8
+    var effectPollUs: useconds_t = 40_000
+    var effectSleep: (useconds_t) -> Void = { usleep($0) }
+    /// The target app's state through Accessibility, before and after the
+    /// post; nil when it cannot be read. Replaceable in tests.
+    public var observeApp: (pid_t) -> AXSnapshot? = { AXSnapshot.read(pid: $0) }
+    /// A captured frame after the given session-clock time showed a change.
+    /// The session sets it while capture runs; nil = no frames to ask.
+    public var screenChangedAfter: ((Double) -> Bool)?
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -441,7 +454,7 @@ public final class Executor {
         // AX first.
         switch preferAX ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
-            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
+            if let p = cursor, let hit = backgroundHit(app, at: p, pid: pid) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
             }
         case .type(let text):
@@ -462,7 +475,14 @@ public final class Executor {
             break
         }
 
-        // Fallback: events to the process; the real pointer stays put.
+        // Fallback: events to the process; the real pointer stays put. A
+        // background app can ignore them (Chromium browsers and System
+        // Settings did, and every click came back "done"): a click, keys or
+        // text count as done only once the app or the screen shows a change
+        // (EffectProbe.swift); otherwise the brain gets `no_effect` and can
+        // try another way.
+        let checks = Self.expectsEffect(cmd, planned: planned)
+        let before = checks ? observeApp(pid) : nil
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
@@ -473,10 +493,92 @@ public final class Executor {
         }
         var observed: [String: String] = ["pid": String(pid)]
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
-        return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+        let via = planned.isEmpty ? "noop" : "pid-events"
+        if checks {
+            guard let effect = waitForEffect(pid: pid, before: before, since: t) else {
+                observed["effect"] = "none"
+                return ExecOutcome(ok: false, error: Self.noEffect(cmd, waited: effectWait), via: via, postedAt: t,
+                                   observed: observed, planned: planned, cursor: cursor)
+            }
+            observed["effect"] = effect
+        }
+        return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
-    /// Press a button-like element, or focus a text element.
+    // MARK: - Background hit test (Chromium browsers and Electron apps)
+
+    /// Apps whose accessibility hit test answers from a cache and only
+    /// starts the real one (Chromium, ui/accessibility/platform/
+    /// browser_accessibility_manager.cc `CachingAsyncHitTest`: "the
+    /// asynchronous result will be used for the next call"), and whose web
+    /// pages get an accessibility tree only once an assistive client reads
+    /// the application's role (chrome/browser/chrome_browser_application_mac.mm
+    /// `accessibilityRole`; Electron behaves the same). Chrome, Brave, Edge,
+    /// Arc, Vivaldi, Opera (SecureFieldMask.chromiumBrowsers) and any app
+    /// built on Electron. Replaceable in tests.
+    public var asksTwice: (pid_t) -> Bool = { pid in
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        let framework = app.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+        return SecureFieldMask.wantsManualAccessibility(
+            bundleID: app.bundleIdentifier, electron: framework.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+    }
+    /// The hit test itself. Replaceable in tests (no real app needed).
+    public var hitTest: (AXNode, CGPoint) -> AXNode? = { $0.elementOrDeepest(at: $1) }
+    /// How many more times, and how far apart, an app that asks twice is asked.
+    public var hitRetries = 3
+    public var hitRetryDelay: Double = 0.12
+    var hitSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Answers that stand for the page or the window rather than something
+    /// in it: not settled, ask again while there are tries left.
+    static let coarseHitRoles: Set<String> = [
+        "AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXWebArea",
+    ]
+
+    /// The element under a Background click. For an app that asks twice the
+    /// application's role is read first (that turns its accessibility on),
+    /// then the hit test is asked again after a pause until it gives the
+    /// same answer twice and that answer is inside the page, or the tries
+    /// run out. Before this, Chrome answered a click on a link with the
+    /// page's container (no tree yet, or the cached guess), nothing was
+    /// pressable, and the click fell through to posted events the browser
+    /// ignored (public #1297, #1662, #2018).
+    func backgroundHit(_ app: AXNode, at p: CGPoint, pid: pid_t) -> AXNode? {
+        guard asksTwice(pid) else { return hitTest(app, p) }
+        _ = app.role
+        let pause = useconds_t(max(0, hitRetryDelay) * 1_000_000)
+        return Self.settledHit(ask: { hitTest(app, p) }, role: { $0.role }, same: { CFEqual($0.element, $1.element) },
+                               retries: hitRetries, pause: { hitSleep(pause) })
+    }
+
+    /// Ask, then ask again up to `retries` times with a pause before each,
+    /// until two answers in a row are the same element and it is not a
+    /// coarse one; the last answer otherwise. Pure, for tests.
+    static func settledHit<E>(ask: () -> E?, role: (E) -> String, same: (E, E) -> Bool, retries: Int,
+                              pause: () -> Void) -> E? {
+        var hit = ask()
+        for _ in 0..<max(0, retries) {
+            pause()
+            let again = ask()
+            let settled = (hit.flatMap { h in again.map { same(h, $0) } } ?? false)
+                && !coarseHitRoles.contains(again.map(role) ?? "")
+            hit = again ?? hit
+            if settled { break }
+        }
+        return hit
+    }
+
+    /// Roles an AXPress action is never performed on, whatever they claim:
+    /// pressing the page or the window is not a click on anything.
+    static let neverPressed: Set<String> = [
+        "AXApplication", "AXWindow", "AXSheet", "AXDrawer", "AXWebArea", "AXScrollArea", "AXMenu", "AXMenuBar", "AXToolbar",
+    ]
+
+    /// Focus a text element, or press an element that offers AXPress: a
+    /// button, link, checkbox or tab, and also a web page's clickable div or
+    /// span (Chromium reports those as AXGroup or AXStaticText with the
+    /// action; pressRoles alone missed them and the click fell through to
+    /// posted events). Never the page, the window or another structural
+    /// element (`neverPressed`), whatever actions they list.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
         var node: AXNode? = hit
         for _ in 0..<4 {
@@ -489,7 +591,7 @@ public final class Executor {
                 obs["focused"] = String(AXNode.application(pid: n.pid).focused.map { CFEqual($0.element, n.element) } ?? false)
                 return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
             }
-            if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
+            if !Self.neverPressed.contains(n.role), n.actions.contains(kAXPressAction) {
                 let t = clock.now()
                 guard n.perform(kAXPressAction) else { return nil }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)

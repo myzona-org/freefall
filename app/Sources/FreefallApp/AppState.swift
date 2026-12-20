@@ -14,9 +14,26 @@ struct Step: Identifiable, Codable, Equatable {
     var status: Status
     var ok = true
     var via = ""
+    /// The client's refusal ("no_effect: the app did not react…"), kept so
+    /// History can say why a step failed; nil for a step that ran.
+    var error: String?
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
     var waitedMs: Double?  // confirmation wait inside Act
     var totalMs: Double { [see, send, think, act, app, check].compactMap { $0 }.reduce(0, +) }
+
+    /// What the row reads: the plain words for a step that ran, the
+    /// refusal's own words for one that failed (a refused click read
+    /// "Clicked", the same as one that worked: public #1297, #928). A failed
+    /// row saved before the reason was kept reads "Failed".
+    var detail: String {
+        guard !ok else { return text }
+        guard let error, !error.isEmpty else { return "Failed" }
+        if let colon = error.firstIndex(of: ":") {
+            let words = error[colon...].dropFirst().drop(while: { $0 == " " })
+            return words.isEmpty ? error : String(words)
+        }
+        return error
+    }
 }
 
 struct TaskRecord: Identifiable, Codable, Equatable {
@@ -1504,7 +1521,8 @@ final class AppState: ObservableObject {
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
-        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
+        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via,
+                     error: out.ok ? nil : out.error)
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
         TaskBook.record(s, session: brainSession, in: &tasks)
     }
