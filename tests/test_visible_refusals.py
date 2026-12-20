@@ -125,3 +125,41 @@ def test_a_drive_refusal_names_the_line_and_the_reason_in_the_stopped_note(monke
     ], notes
     err = capfd.readouterr().err
     assert "c_000000000001 click 60 40 left did not run: off_target_window: blocked by another app's window" in err
+
+
+# ----------------------------------------------- the Mac client's no_effect refusal
+def test_no_effect_from_the_client_is_feedback_the_planner_recovers_from(monkeypatch, capfd):
+    """The Mac client's Background fallback now fails a click or keys the app
+    did not react to (`no_effect`, app/Sources/FreefallClient/EffectProbe.swift).
+    Nothing happened, so the planner is told and tries another way; the
+    refused line is a note on the task."""
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 40 30"], ['open "https://example.com"', 'done "opened"']], seen)
+    refusal = "no_effect: the app did not react to the posted click within 800 ms (its focus, text, selection and windows did not change, nor did the screen); events posted to an app's process are ignored by some apps"
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="show me the example site")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == "click 40 30"
+            await refuse(ws, first, refusal)
+            noted = (await until(ws, "task.updated", state="active"))["notes"]
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert second["line"] == 'open "https://example.com"'
+            await ack(ws, second)
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "task.updated", state="done")
+            return noted
+
+    noted = asyncio.run(run())
+    feedback = seen[1][1]
+    assert "click 40 30 did not run (no_effect)" in feedback and 'open "https://..."' in feedback
+    assert "Do not repeat the same line" in feedback
+    assert noted == ["click 40 30 did not run: " + refusal[: REFUSAL_REASON_CHARS - 1] + "…"], noted
+    assert "c_000000000001 click 40 30 did not run: no_effect: the app did not react" in capfd.readouterr().err
+    # Drive mode: the real pointer is in play, so the task stops as for any other error.
+    from freefall.server.dispatch import recoverable
+
+    assert recoverable(refusal, "background") and recoverable(refusal, "drive") is None

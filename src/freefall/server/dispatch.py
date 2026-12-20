@@ -395,6 +395,13 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    # The Mac client's Background fallback posts events to the app's process
+    # and now waits for an effect (focus, text, selection, window or screen
+    # change); none means the app ignored them, so the line did not happen.
+    "no_effect": "the app did not react to it: Background mode posts events to the app's process, and some "
+    "apps (Chromium browsers among them) ignore those. Do not repeat the same line. Try another way: open a "
+    'page with open "https://...", act on an element by its number (press #N, type #N), or type into the field '
+    "that already has focus; if nothing else works, tell the user with say that this step needs Drive mode.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
