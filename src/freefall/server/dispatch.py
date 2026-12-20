@@ -4,6 +4,7 @@ import asyncio
 import base64
 import math
 import os
+import sys
 import time
 import uuid
 from contextlib import suppress
@@ -15,10 +16,20 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    parse_line,
+    short_line,
+)
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
+from ..redact import redact
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
 
@@ -403,6 +414,28 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
+# The reason part of a refusal note: room for the line before it inside the
+# session's 300-character note cap, keys scrubbed like other error text.
+REFUSAL_REASON_CHARS = 160
+
+
+def refusal_note(cmd, why) -> str:
+    """`press return did not run: the focused element is unknown (not
+    confirmed)`: the refused line (short_line: a long typed payload is
+    summarised) and the gate's or the client's reason, for brain.log, the
+    task's notes and the stopped note."""
+    reason = " ".join(redact(str(why or "refused")).split())
+    if len(reason) > REFUSAL_REASON_CHARS:
+        reason = reason[: REFUSAL_REASON_CHARS - 1] + "…"
+    return f"{short_line(cmd)} did not run: {reason}"
+
+
+def log(line: str) -> None:
+    """One line on stderr: the app keeps the brain's stderr as brain.log
+    (the same as session.log; session imports this module)."""
+    print(line, file=sys.stderr, flush=True)
+
+
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
@@ -595,6 +628,12 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
+            # The refused line and why, in brain.log and in the task's notes
+            # (History): a task that stopped said only "command failed or
+            # denied", and the line that stopped it had no row anywhere
+            # (public #928, #1297, #2018).
+            refused = refusal_note(cmd, error or timing.extra.get("reason"))
+            log(f"{s.cmd_id} {refused}")
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
@@ -603,8 +642,12 @@ class SessionBrain(Brain):
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
+                if s.current is not None:
+                    s.tasks.note(refused, s.current)
+                    await s.publish_tasks()
             else:
-                self.killswitch.trigger("command failed or denied")
+                # The task ends here; the stopped note names the line and the reason.
+                self.killswitch.trigger(refused)
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
@@ -643,7 +686,7 @@ class SessionBrain(Brain):
             self._recoveries += 1
             self.feedback.append(why)
         else:
-            self.killswitch.trigger("command failed or denied")
+            self.killswitch.trigger(refusal_note(cmd, "too long for Windows Drive"))
         return True
 
     async def report(self, timing):

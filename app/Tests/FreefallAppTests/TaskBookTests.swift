@@ -96,3 +96,47 @@ private func step(_ id: String, _ line: String) -> Step {
     #expect(!tasks.contains { $0.id == "stale" })
     #expect(tasks.contains { $0.title == "B" && $0.state == "active" })
 }
+
+/// A refused step keeps the client's reason and reads it, not the plain
+/// words of a step that ran (public #1297, #928: a refused click showed
+/// "Clicked", and the reason was nowhere).
+@Test func aFailedStepReadsItsRefusalReason() {
+    var s = Step(id: "c_1", line: "click 102 390 left", text: "Clicked", status: .failed, ok: false,
+                 error: "no_effect: the app did not react to the posted click")
+    #expect(s.detail == "the app did not react to the posted click")
+    s.error = "no_target_app"  // a bare code still reads
+    #expect(s.detail == "no_target_app")
+    let ran = Step(id: "c_2", line: "click 1 2 left", text: "Clicked", status: .done)
+    #expect(ran.detail == "Clicked" && ran.error == nil)
+}
+
+/// A failed step saved before the reason was kept (no `error` in
+/// history.json) still names the failure rather than reading like a success,
+/// and the record round-trips without inventing one.
+@Test func aLegacyFailedStepWithoutAReasonStillNamesTheFailure() throws {
+    let json = """
+    [{"id":"2","title":"open youtube","state":"stopped","started":700000000,"ended":700000010,"mode":"background","notes":[],
+      "steps":[
+        {"id":"c_ok","line":"click 343 560","text":"Clicked","status":"done","ok":true,"via":"pid-events"},
+        {"id":"c_fail","line":"click 305 547","text":"Clicked","status":"failed","ok":false,"via":"none"}
+      ]}]
+    """
+    let tasks = try JSONDecoder().decode([TaskRecord].self, from: Data(json.utf8))
+    let ran = tasks[0].steps[0], failed = tasks[0].steps[1]
+    #expect(ran.detail == "Clicked")
+    #expect(failed.error == nil && failed.detail == "Failed")
+    let again = try JSONDecoder().decode([TaskRecord].self, from: JSONEncoder().encode(tasks))
+    #expect(again[0].steps[1].error == nil && again[0].steps[1].detail == "Failed")
+}
+
+/// `commandDone` keeps the client's error on the failed step only.
+@Test func aRefusedCommandKeepsItsErrorOnTheStep() {
+    var tasks: [TaskRecord] = []
+    TaskBook.update(TaskUpdated(taskID: "1", state: "active", title: "open the site"), session: "s_a", mode: "background", in: &tasks)
+    let failed = Step(id: "c_1", line: "press cmd+l", text: Step.words(for: "press cmd+l"), status: .failed, ok: false, via: "pid-events",
+                      error: "no_effect: the app did not react to the posted keys")
+    TaskBook.record(failed, session: "s_a", in: &tasks)
+    TaskBook.record(Step(id: "c_2", line: "click 1 2", text: "Clicked", status: .done, ok: true, via: "ax-press"), session: "s_a", in: &tasks)
+    #expect(tasks[0].steps.map(\.detail) == ["the app did not react to the posted keys", "Clicked"])
+    #expect(tasks[0].steps.map(\.error) == ["no_effect: the app did not react to the posted keys", nil])
+}
