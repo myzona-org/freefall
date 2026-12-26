@@ -790,15 +790,75 @@ public final class Executor {
             bundleID: running?.bundleIdentifier,
             electron: electron.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
     }
-    /// Asks the app to build its pages' accessibility tree (once per process;
-    /// set back when the session ends). Replaceable in tests.
-    var exposeWebTree: (pid_t) -> Void = { SecureFieldMask.enableManualAccessibility(pid: $0) }
+    /// Asks the app to build its pages' accessibility tree: AXManualAccessibility
+    /// (once per process; set back when the session ends), which Electron
+    /// handles (shell/browser/mac/electron_application.mm), and a read of the
+    /// application's role, which is Chrome's own switch: its application
+    /// object turns accessibility on when an assistive client reads the role
+    /// (chrome/browser/chrome_browser_application_mac.mm `accessibilityRole`)
+    /// and handles AXEnhancedUserInterface but not AXManualAccessibility.
+    /// Replaceable in tests.
+    var exposeWebTree: (pid_t) -> Void = { pid in
+        SecureFieldMask.enableManualAccessibility(pid: pid)
+        _ = Executor.appForHitTest(pid).role
+    }
     /// The AX press or focus for a left click at a global point, or nil when
-    /// none applies. `web`: a page in a Chromium browser or an Electron app.
+    /// none applies. `web`: a page in a Chromium browser or an Electron app,
+    /// whose hit test is asked again until its answer settles (`settledHit`).
     /// Replaceable in tests.
     lazy var axClickAt: (pid_t, CGPoint, Bool, [OSEvent]) -> ExecOutcome? = { [unowned self] pid, p, web, planned in
-        guard let hit = Self.appForHitTest(pid).elementOrDeepest(at: p) else { return nil }
+        let app = Self.appForHitTest(pid)
+        guard let hit = web ? self.settledWebHit(app, at: p) : self.hitTest(app, p) else { return nil }
         return self.axClick(hit, planned: planned, cursor: p, web: web)
+    }
+
+    // MARK: - Settled hit test (Chromium browsers and Electron apps)
+
+    /// The hit test itself. Replaceable in tests (no real app needed).
+    var hitTest: (AXNode, CGPoint) -> AXNode? = { $0.elementOrDeepest(at: $1) }
+    /// How many more times, and how far apart, a page's hit test is asked.
+    var hitRetries = 3
+    var hitRetryDelay: Double = 0.12
+    var hitSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Answers that stand for the page or the window rather than something
+    /// in it: not settled, ask again while there are tries left.
+    static let coarseHitRoles: Set<String> = [
+        "AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXWebArea",
+    ]
+
+    /// The element under a Background click into a page. Chromium's hit test
+    /// answers synchronously from what it has (the last hovered element when
+    /// the point is inside it, else a bounding-box guess of its own: "wrong
+    /// in cases of z-index, overflow, and other more complicated layouts")
+    /// and starts the real one in the background, whose result "will be used
+    /// for the next call" (ui/accessibility/platform/
+    /// browser_accessibility_manager.cc `CachingAsyncHitTest`). So the hit
+    /// test is asked again after a pause until two answers in a row name the
+    /// same element and it is something inside the page, or the tries run
+    /// out; then the last answer stands. Before this, the first answer was
+    /// the page's container or the element of the last click, and a click on
+    /// a link pressed nothing or the wrong thing (public #1297, #1662, #2018).
+    func settledWebHit(_ app: AXNode, at p: CGPoint) -> AXNode? {
+        let pause = useconds_t(max(0, hitRetryDelay) * 1_000_000)
+        return Self.settledHit(ask: { hitTest(app, p) }, role: { $0.role }, same: { CFEqual($0.element, $1.element) },
+                               retries: hitRetries, pause: { hitSleep(pause) })
+    }
+
+    /// Ask, then ask again up to `retries` times with a pause before each,
+    /// until two answers in a row are the same element and it is not a
+    /// coarse one; the last answer otherwise. Pure, for tests.
+    static func settledHit<E>(ask: () -> E?, role: (E) -> String, same: (E, E) -> Bool, retries: Int,
+                              pause: () -> Void) -> E? {
+        var hit = ask()
+        for _ in 0..<max(0, retries) {
+            pause()
+            let again = ask()
+            let settled = (hit.flatMap { h in again.map { same(h, $0) } } ?? false)
+                && !coarseHitRoles.contains(again.map(role) ?? "")
+            hit = again ?? hit
+            if settled { break }
+        }
+        return hit
     }
     /// The point is on the app's own controls, shown to be outside any web
     /// page (`provenNative`). Replaceable in tests.
