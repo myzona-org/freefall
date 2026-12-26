@@ -465,6 +465,14 @@ RECOVERY_HINTS = {
     "background_web_click": "the page did not take that click: in this browser a Background click works only on a "
     "link, button, field or other element with a press action. Click one of those, use press #N or keys such as "
     "Tab and Return, or ask the user with say to switch to Drive mode.",
+    # Mac, Background mode: the fallback posted a click, keys or text to the
+    # app's process and waited for an effect (focus, text, selection, window
+    # or screen change); none came, so the app ignored them and the line did
+    # not happen.
+    "no_effect": "the app did not react to it: Background mode posts events to the app's process, and some apps "
+    "ignore those. Do not repeat the same line. Try another way: open a page with open \"https://...\", act on an "
+    "element by its number (press #N, type #N), use keys such as Tab and Return in the field that already has "
+    "focus, or ask the user with say to switch to Drive mode.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "

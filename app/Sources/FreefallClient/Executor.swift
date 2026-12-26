@@ -332,6 +332,19 @@ public final class Executor {
     /// falling back to key events (which would otherwise insert a duplicate copy).
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Background fallback (events posted to the app's process): how long a
+    /// click, keys or text get to show an effect before the command fails
+    /// with `no_effect` (EffectProbe.swift). Frames come at most 4 a second,
+    /// so this spans a few of them.
+    public var effectWait: Double = 0.8
+    var effectPollUs: useconds_t = 40_000
+    var effectSleep: (useconds_t) -> Void = { usleep($0) }
+    /// The target app's state through Accessibility, before and after the
+    /// post; nil when it cannot be read. Replaceable in tests.
+    public var observeApp: (pid_t) -> AXSnapshot? = { AXSnapshot.read(pid: $0) }
+    /// A captured frame after the given session-clock time showed a change.
+    /// The session sets it while capture runs; nil = no frames to ask.
+    public var screenChangedAfter: ((Double) -> Bool)?
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -665,7 +678,14 @@ public final class Executor {
             if !native { return fail(Self.webClickRefused) }
         }
 
-        // Fallback: events to the process; the real pointer stays put.
+        // Fallback: events to the process; the real pointer stays put. A
+        // background app can ignore them (System Settings did, and a
+        // Chromium browser's own controls can; every click came back
+        // "done"): a click, keys or text count as done only once the app or
+        // the screen shows a change (EffectProbe.swift); otherwise the brain
+        // gets `no_effect` and can try another way.
+        let checks = Self.expectsEffect(cmd, planned: planned)
+        let before = checks ? observeApp(pid) : nil
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
@@ -676,7 +696,16 @@ public final class Executor {
         }
         var observed: [String: String] = ["pid": String(pid)]
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
-        return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+        let via = planned.isEmpty ? "noop" : "pid-events"
+        if checks {
+            guard let effect = waitForEffect(pid: pid, before: before, since: t) else {
+                observed["effect"] = "none"
+                return ExecOutcome(ok: false, error: Self.noEffect(cmd, waited: effectWait), via: via, postedAt: t,
+                                   observed: observed, planned: planned, cursor: cursor)
+            }
+            observed["effect"] = effect
+        }
+        return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
     // MARK: - File windows from the panel service (public #2977)
