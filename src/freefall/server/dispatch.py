@@ -4,6 +4,7 @@ import asyncio
 import base64
 import math
 import os
+import sys
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -28,13 +29,16 @@ from ..commands import (
     describe_command,
     parse_line,
     quote,
+    short_line,
 )
 from ..open_links import SCHEME, planner_link
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
+from ..redact import redact
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
+from ..typed_text import scrub as scrub_typed
 
 
 def target(cmd, frame):
@@ -511,6 +515,34 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
+# The reason part of a refusal note: room for the line before it inside the
+# session's 300-character note cap, keys scrubbed like other error text.
+REFUSAL_REASON_CHARS = 160
+
+
+def refusal_note(cmd, why) -> str:
+    """`press return did not run: the focused element is unknown (not
+    confirmed)`: the refused line (short_line: a long typed payload is
+    summarised) and the gate's or the client's reason, for brain.log, the
+    task's notes and the stopped note. A typed value is kept only as its
+    length (`type [typed 5 chars: text] did not run: …`), as History and
+    the logs keep typed text everywhere else."""
+    line = short_line(cmd)
+    text = cmd.args.get("text")
+    if not (isinstance(text, str) and line == f"{cmd.verb} ({len(text)} characters)"):
+        line = scrub_typed(line)  # the line quotes its text; the summarised form has no value in it
+    reason = " ".join(redact(str(why or "refused")).split())
+    if len(reason) > REFUSAL_REASON_CHARS:
+        reason = reason[: REFUSAL_REASON_CHARS - 1] + "…"
+    return f"{line} did not run: {reason}"
+
+
+def log(line: str) -> None:
+    """One line on stderr: the app keeps the brain's stderr as brain.log
+    (the same as session.log; session imports this module)."""
+    print(line, file=sys.stderr, flush=True)
+
+
 def _host(link: str) -> str:
     """https://www.claude.ai/new -> claude.ai (lowercase, no www., no port)."""
     host = (urlsplit(link).hostname or "").lower()
@@ -964,6 +996,12 @@ class SessionBrain(Brain):
                 # a third time.
                 self._turn_actions.pop()
             self.interrupt("command rejected")
+            # The refused line and why, in brain.log and in the task's notes
+            # (History): a task that stopped said only "command failed or
+            # denied", and the line that stopped it had no row anywhere
+            # (public #928, #1297, #2018).
+            refused = refusal_note(cmd, error or timing.extra.get("reason"))
+            log(f"{s.cmd_id} {refused}")
             if held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
@@ -989,12 +1027,17 @@ class SessionBrain(Brain):
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
+                if s.current is not None:
+                    s.tasks.note(refused, s.current)
+                    await s.publish_tasks()
             elif self._repeat_blocked and (why or hint):
                 # The repeat guard already skipped a line of this turn, a third
                 # copy of the last two: the turn ends as stuck with its reason.
                 pass
             else:
-                self.killswitch.trigger(timing.extra.get("stop_reason") or "command failed or denied")
+                # The task ends here: the stopped note names the line and the
+                # reason (the brain's own stop reason first, when it set one).
+                self.killswitch.trigger(timing.extra.get("stop_reason") or refused)
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
@@ -1073,7 +1116,7 @@ class SessionBrain(Brain):
             self._recoveries += 1
             self.feedback.append(why)
         else:
-            self.killswitch.trigger("command failed or denied")
+            self.killswitch.trigger(refusal_note(cmd, "too long for Windows Drive"))
         return True
 
     async def model_called(self, *, turn, timing, images):

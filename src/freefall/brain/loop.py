@@ -2461,6 +2461,7 @@ class Brain:
                 )
                 self._log("resend_refused", line=cmd.verb, turn=self._turn_no)
             timing.dispatched_t = self.clock.now()
+            timing.extra["reason"] = verdict.reason  # the server names it in the task's note and log
             self._note_element(cmd, f"denied: {verdict.reason}")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
