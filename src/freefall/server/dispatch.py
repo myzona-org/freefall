@@ -4,6 +4,7 @@ import asyncio
 import base64
 import math
 import os
+import sys
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -28,13 +29,16 @@ from ..commands import (
     describe_command,
     parse_line,
     quote,
+    short_line,
 )
 from ..open_links import SCHEME, planner_link
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
+from ..redact import redact
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
+from ..typed_text import scrub as scrub_typed
 
 
 def target(cmd, frame):
@@ -465,6 +469,14 @@ RECOVERY_HINTS = {
     "background_web_click": "the page did not take that click: in this browser a Background click works only on a "
     "link, button, field or other element with a press action. Click one of those, use press #N or keys such as "
     "Tab and Return, or ask the user with say to switch to Drive mode.",
+    # Mac, Background mode: the fallback posted a click, keys or text to the
+    # app's process and waited for an effect (focus, text, selection, window
+    # or screen change); none came, so the app ignored them and the line did
+    # not happen.
+    "no_effect": "the app did not react to it: Background mode posts events to the app's process, and some apps "
+    "ignore those. Do not repeat the same line. Try another way: open a page with open \"https://...\", act on an "
+    "element by its number (press #N, type #N), use keys such as Tab and Return in the field that already has "
+    "focus, or ask the user with say to switch to Drive mode.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
@@ -494,6 +506,13 @@ FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects
 # after the line that moved it, and at most FOCUS_WAIT_S (SessionBrain.await_focus).
 FOCUS_SETTLED_S = FOCUS_REPORT_LAG_S + 0.6
 FOCUS_WAIT_S = 0.6
+# How long a Space, Return or spaced text that would ask only because the
+# focused element is unknown waits, after the lines before it ran, for the
+# client's report of it (brain `_with_fresh_focus`). The Mac client's settled
+# report comes FOCUS_SETTLED_S after the line that moved focus, so a report
+# that is coming arrives inside this; past it the line asks as before.
+FRESH_FOCUS_WAIT_S = 2.5
+FRESH_FOCUS_POLL_S = 0.05
 
 
 def _cmd_serial(cmd_id) -> int:
@@ -501,6 +520,34 @@ def _cmd_serial(cmd_id) -> int:
     if isinstance(cmd_id, str) and cmd_id.startswith("c_") and cmd_id[2:].isdigit() and len(cmd_id) <= 24:
         return int(cmd_id[2:])
     return 0
+
+
+# The reason part of a refusal note: room for the line before it inside the
+# session's 300-character note cap, keys scrubbed like other error text.
+REFUSAL_REASON_CHARS = 160
+
+
+def refusal_note(cmd, why) -> str:
+    """`press return did not run: the focused element is unknown (not
+    confirmed)`: the refused line (short_line: a long typed payload is
+    summarised) and the gate's or the client's reason, for brain.log, the
+    task's notes and the stopped note. A typed value is kept only as its
+    length (`type [typed 5 chars: text] did not run: …`), as History and
+    the logs keep typed text everywhere else."""
+    line = short_line(cmd)
+    text = cmd.args.get("text")
+    if not (isinstance(text, str) and line == f"{cmd.verb} ({len(text)} characters)"):
+        line = scrub_typed(line)  # the line quotes its text; the summarised form has no value in it
+    reason = " ".join(redact(str(why or "refused")).split())
+    if len(reason) > REFUSAL_REASON_CHARS:
+        reason = reason[: REFUSAL_REASON_CHARS - 1] + "…"
+    return f"{line} did not run: {reason}"
+
+
+def log(line: str) -> None:
+    """One line on stderr: the app keeps the brain's stderr as brain.log
+    (the same as session.log; session imports this module)."""
+    print(line, file=sys.stderr, flush=True)
 
 
 def _host(link: str) -> str:
@@ -869,6 +916,34 @@ class SessionBrain(Brain):
                 break
         self._log("focus_wait", waited_s=round(time.monotonic() - t0, 3), fresh=self.client_focus() is not None)
 
+    def focus_names_key_app(self):
+        """The client's focus report describes the app keys go to. It reads
+        the target app's focus when the session has one (Private mode), else
+        the frontmost app's; in Background mode without a target, keys go to
+        the app last opened or clicked, which may be behind. The client sets
+        `frontmost_bundle` only when the app in front is the one its keys go
+        to, so without a target that is the proof."""
+        s = self.executor.s
+        return bool(s.target_app) or isinstance(s.state.get("frontmost_bundle"), str)
+
+    async def fresh_focus(self):
+        """`client_focus()` once a report read after the last line this
+        session sent counts, waited for up to FRESH_FOCUS_WAIT_S; None when
+        none came in time, the run stopped meanwhile, or the report cannot
+        be about the app keys go to (`focus_names_key_app`). Unlike
+        await_focus this runs after the lines before this one ran, whether
+        or not a report was due when the line streamed."""
+        deadline = time.monotonic() + FRESH_FOCUS_WAIT_S
+        while True:
+            if self._stopping():
+                return None
+            focus = self.client_focus()
+            if focus is not None:
+                return focus if self.focus_names_key_app() else None
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(FRESH_FOCUS_POLL_S)
+
     async def _start_cmd(self, cmd, frame):
         s = self.executor.s
         s.serial += 1
@@ -956,6 +1031,12 @@ class SessionBrain(Brain):
                 # a third time.
                 self._turn_actions.pop()
             self.interrupt("command rejected")
+            # The refused line and why, in brain.log and in the task's notes
+            # (History): a task that stopped said only "command failed or
+            # denied", and the line that stopped it had no row anywhere
+            # (public #928, #1297, #2018).
+            refused = refusal_note(cmd, error or timing.extra.get("reason"))
+            log(f"{s.cmd_id} {refused}")
             if held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
@@ -981,12 +1062,17 @@ class SessionBrain(Brain):
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
+                if s.current is not None:
+                    s.tasks.note(refused, s.current)
+                    await s.publish_tasks()
             elif self._repeat_blocked and (why or hint):
                 # The repeat guard already skipped a line of this turn, a third
                 # copy of the last two: the turn ends as stuck with its reason.
                 pass
             else:
-                self.killswitch.trigger(timing.extra.get("stop_reason") or "command failed or denied")
+                # The task ends here: the stopped note names the line and the
+                # reason (the brain's own stop reason first, when it set one).
+                self.killswitch.trigger(timing.extra.get("stop_reason") or refused)
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
@@ -1065,7 +1151,7 @@ class SessionBrain(Brain):
             self._recoveries += 1
             self.feedback.append(why)
         else:
-            self.killswitch.trigger("command failed or denied")
+            self.killswitch.trigger(refusal_note(cmd, "too long for Windows Drive"))
         return True
 
     async def model_called(self, *, turn, timing, images):

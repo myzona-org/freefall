@@ -1886,6 +1886,11 @@ FAST_VERBS = {"el_press", "el_type"}
 # focus, the client refuses the line with this error instead of clicking or
 # typing at the element's centre, and the brain checks it the normal way.
 AX_FOCUS_FAILED = "ax_focus_failed"
+# The floor for Space, Return or spaced text when nothing names what has
+# keyboard focus. The brain reads it back: a line that asks for this reason
+# alone is assessed again once the client reports the focused element
+# (brain/loop.py `_with_fresh_focus`), through every rule here.
+UNKNOWN_FOCUS = "the focused element is unknown"
 # A client refuses to type into a password field unless the line carries
 # `confirmed` (the user said yes to it); the brain then asks and sends it
 # again with the yes.
@@ -3430,7 +3435,7 @@ class SafetyGate:
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
-                floor = "the focused element is unknown"
+                floor = UNKNOWN_FOCUS
             if not floor and cmd.verb in TEXT_VERBS and presses_focus(cmd):
                 # The client reports a button has focus: a typed space or line
                 # break presses it, whatever field the line names. A Space or
@@ -3476,7 +3481,7 @@ class SafetyGate:
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
-                floor = "the focused element is unknown"
+                floor = UNKNOWN_FOCUS
             if not floor and cmd.verb in ("press", "hold"):
                 # Delete on a selected mail, event or note deletes it.
                 floor = deletes_selection(self.keys_down(cmd, held), focus or fields_only(screen))

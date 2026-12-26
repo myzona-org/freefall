@@ -64,7 +64,7 @@ def test_a_batch_that_ends_refused_counts_every_turn(monkeypatch):
     result, lines, seen = run_turns(monkeypatch, turns)
     assert len(seen) == MAX_RECOVERIES + 1
     assert lines == [line for t in turns[: MAX_RECOVERIES + 1] for line in t]
-    assert result.status == "stopped" and result.summary == "command failed or denied"
+    assert result.status == "stopped" and result.summary == 'open "Missing 2" did not run: open_not_found'
 
 
 def test_a_turn_that_ran_and_was_not_refused_starts_the_count_over(monkeypatch):

@@ -332,6 +332,19 @@ public final class Executor {
     /// falling back to key events (which would otherwise insert a duplicate copy).
     public var axTypeSettleTimeout: Double = 0.2
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Background fallback (events posted to the app's process): how long a
+    /// click, keys or text get to show an effect before the command fails
+    /// with `no_effect` (EffectProbe.swift). Frames come at most 4 a second,
+    /// so this spans a few of them.
+    public var effectWait: Double = 0.8
+    var effectPollUs: useconds_t = 40_000
+    var effectSleep: (useconds_t) -> Void = { usleep($0) }
+    /// The target app's state through Accessibility, before and after the
+    /// post; nil when it cannot be read. Replaceable in tests.
+    public var observeApp: (pid_t) -> AXSnapshot? = { AXSnapshot.read(pid: $0) }
+    /// A captured frame after the given session-clock time showed a change.
+    /// The session sets it while capture runs; nil = no frames to ask.
+    public var screenChangedAfter: ((Double) -> Bool)?
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -665,7 +678,14 @@ public final class Executor {
             if !native { return fail(Self.webClickRefused) }
         }
 
-        // Fallback: events to the process; the real pointer stays put.
+        // Fallback: events to the process; the real pointer stays put. A
+        // background app can ignore them (System Settings did, and a
+        // Chromium browser's own controls can; every click came back
+        // "done"): a click, keys or text count as done only once the app or
+        // the screen shows a change (EffectProbe.swift); otherwise the brain
+        // gets `no_effect` and can try another way.
+        let checks = Self.expectsEffect(cmd, planned: planned)
+        let before = checks ? observeApp(pid) : nil
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
@@ -676,7 +696,16 @@ public final class Executor {
         }
         var observed: [String: String] = ["pid": String(pid)]
         if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
-        return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+        let via = planned.isEmpty ? "noop" : "pid-events"
+        if checks {
+            guard let effect = waitForEffect(pid: pid, before: before, since: t) else {
+                observed["effect"] = "none"
+                return ExecOutcome(ok: false, error: Self.noEffect(cmd, waited: effectWait), via: via, postedAt: t,
+                                   observed: observed, planned: planned, cursor: cursor)
+            }
+            observed["effect"] = effect
+        }
+        return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
     // MARK: - File windows from the panel service (public #2977)
@@ -761,15 +790,75 @@ public final class Executor {
             bundleID: running?.bundleIdentifier,
             electron: electron.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
     }
-    /// Asks the app to build its pages' accessibility tree (once per process;
-    /// set back when the session ends). Replaceable in tests.
-    var exposeWebTree: (pid_t) -> Void = { SecureFieldMask.enableManualAccessibility(pid: $0) }
+    /// Asks the app to build its pages' accessibility tree: AXManualAccessibility
+    /// (once per process; set back when the session ends), which Electron
+    /// handles (shell/browser/mac/electron_application.mm), and a read of the
+    /// application's role, which is Chrome's own switch: its application
+    /// object turns accessibility on when an assistive client reads the role
+    /// (chrome/browser/chrome_browser_application_mac.mm `accessibilityRole`)
+    /// and handles AXEnhancedUserInterface but not AXManualAccessibility.
+    /// Replaceable in tests.
+    var exposeWebTree: (pid_t) -> Void = { pid in
+        SecureFieldMask.enableManualAccessibility(pid: pid)
+        _ = Executor.appForHitTest(pid).role
+    }
     /// The AX press or focus for a left click at a global point, or nil when
-    /// none applies. `web`: a page in a Chromium browser or an Electron app.
+    /// none applies. `web`: a page in a Chromium browser or an Electron app,
+    /// whose hit test is asked again until its answer settles (`settledHit`).
     /// Replaceable in tests.
     lazy var axClickAt: (pid_t, CGPoint, Bool, [OSEvent]) -> ExecOutcome? = { [unowned self] pid, p, web, planned in
-        guard let hit = Self.appForHitTest(pid).elementOrDeepest(at: p) else { return nil }
+        let app = Self.appForHitTest(pid)
+        guard let hit = web ? self.settledWebHit(app, at: p) : self.hitTest(app, p) else { return nil }
         return self.axClick(hit, planned: planned, cursor: p, web: web)
+    }
+
+    // MARK: - Settled hit test (Chromium browsers and Electron apps)
+
+    /// The hit test itself. Replaceable in tests (no real app needed).
+    var hitTest: (AXNode, CGPoint) -> AXNode? = { $0.elementOrDeepest(at: $1) }
+    /// How many more times, and how far apart, a page's hit test is asked.
+    var hitRetries = 3
+    var hitRetryDelay: Double = 0.12
+    var hitSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Answers that stand for the page or the window rather than something
+    /// in it: not settled, ask again while there are tries left.
+    static let coarseHitRoles: Set<String> = [
+        "AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXWebArea",
+    ]
+
+    /// The element under a Background click into a page. Chromium's hit test
+    /// answers synchronously from what it has (the last hovered element when
+    /// the point is inside it, else a bounding-box guess of its own: "wrong
+    /// in cases of z-index, overflow, and other more complicated layouts")
+    /// and starts the real one in the background, whose result "will be used
+    /// for the next call" (ui/accessibility/platform/
+    /// browser_accessibility_manager.cc `CachingAsyncHitTest`). So the hit
+    /// test is asked again after a pause until two answers in a row name the
+    /// same element and it is something inside the page, or the tries run
+    /// out; then the last answer stands. Before this, the first answer was
+    /// the page's container or the element of the last click, and a click on
+    /// a link pressed nothing or the wrong thing (public #1297, #1662, #2018).
+    func settledWebHit(_ app: AXNode, at p: CGPoint) -> AXNode? {
+        let pause = useconds_t(max(0, hitRetryDelay) * 1_000_000)
+        return Self.settledHit(ask: { hitTest(app, p) }, role: { $0.role }, same: { CFEqual($0.element, $1.element) },
+                               retries: hitRetries, pause: { hitSleep(pause) })
+    }
+
+    /// Ask, then ask again up to `retries` times with a pause before each,
+    /// until two answers in a row are the same element and it is not a
+    /// coarse one; the last answer otherwise. Pure, for tests.
+    static func settledHit<E>(ask: () -> E?, role: (E) -> String, same: (E, E) -> Bool, retries: Int,
+                              pause: () -> Void) -> E? {
+        var hit = ask()
+        for _ in 0..<max(0, retries) {
+            pause()
+            let again = ask()
+            let settled = (hit.flatMap { h in again.map { same(h, $0) } } ?? false)
+                && !coarseHitRoles.contains(again.map(role) ?? "")
+            hit = again ?? hit
+            if settled { break }
+        }
+        return hit
     }
     /// The point is on the app's own controls, shown to be outside any web
     /// page (`provenNative`). Replaceable in tests.

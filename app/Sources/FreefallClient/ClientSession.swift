@@ -475,7 +475,12 @@ public final class ClientSession {
     /// the numbering: the brain refuses a frame whose seq is not above the
     /// last one it has.
     func newCapturer() -> ScreenCapturer {
+        let changes = screenChanges
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
+            // On the capture thread: the executor may be waiting on it. The
+            // capture time, not the send time: a frame of the last command's
+            // change, encoded after this post, must not count for this one.
+            changes.note(changed: f.changedRect, at: f.captured ?? f.ts)
             DispatchQueue.main.async {
                 self?.noteScreenFrame()
                 self?.sendFrame(f)
@@ -485,9 +490,15 @@ public final class ClientSession {
         return c
     }
 
+    /// When captured frames last changed, for the executor's check that a
+    /// Background post did something (EffectProbe.swift).
+    let screenChanges = ScreenChangeLog()
+
     func startCapture() {
         guard !sharingStoppedByUser else { return }  // the user stopped sharing: only a new session shares again
         let c = newCapturer()
+        let changes = screenChanges
+        executor.screenChangedAfter = { changes.changed(after: $0) }
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onHold = { [weak self] why, since in
             DispatchQueue.main.async { self?.heldFrames(why, since: since) }

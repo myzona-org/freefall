@@ -66,6 +66,7 @@ from ..safety.gate import (
     REPORTED_FOCUS,
     SECURE_FIELD,
     TEXT_VERBS,
+    UNKNOWN_FOCUS,
     SafetyGate,
     Verdict,
     _unside,
@@ -1593,6 +1594,45 @@ class Brain:
         """Wait briefly for a focus report that is due (SessionBrain)."""
         return None
 
+    async def fresh_focus(self) -> dict | None:
+        """The client's focus report read after the lines before this one
+        ran, waited for (SessionBrain); None here: the CLI brain has no
+        client report."""
+        return None
+
+    async def _with_fresh_focus(self, cmd: Command, frame: Frame, assessed: Verdict, plan: dict | None) -> Verdict:
+        """Lines are assessed as they stream, before the lines before them
+        run. A Space, Return or spaced text after a line that moved focus
+        (`press cmd+l`, a click, a `type`) is then assessed with no focused
+        element, and asks for that reason alone (UNKNOWN_FOCUS); await_focus
+        helps only when the client's report is already due when the line
+        streams. This runs in command order, after those lines ran: it waits
+        for the client's report of what has focus now and, with one,
+        assesses the line again with that element as its target, through
+        every gate rule. Chrome's address bar after `press cmd+l` then runs
+        (a search or address field's Return only loads or searches); a chat
+        composer, a text area in a browser or mail app, a Send or Delete
+        button still ask, and a field inside a dialog is never read this way.
+        Any other verdict, and one with a risk score at or over the
+        threshold, is kept as it is."""
+        if assessed.action != "confirm" or assessed.reason != UNKNOWN_FOCUS:
+            return assessed
+        if assessed.risk is None or assessed.risk >= self.gate.threshold:
+            return assessed
+        if not presses_focus(cmd) or command_element(cmd) or self._stopping():
+            return assessed
+        focus = await self.fresh_focus()
+        if focus is None or focus.get("dialog") or self._stopping():
+            return assessed
+        self._log("focus_recheck", line=cmd.raw, focus=element_describe(focus))
+        context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+        # Marked as the client's fresh report, as _plan marks one: a typed
+        # space onto a focused button then asks (gate focused_button).
+        keywords = {**(plan or {}), "targets": [{**focus, REPORTED_FOCUS: True}]}
+        if keywords.get("blind") == UNKNOWN_FOCUS:
+            keywords["blind"] = ""  # the plan's blind reason was this same unknown focus
+        return await self.gate.assess(cmd, frame, context, allow_fast=False, **keywords)
+
     def needs_focus(self, cmd: Command) -> bool:
         """The gate reads keyboard focus for this line (_plan's focus
         targets): Space or Return, a typed space or line break, a paste."""
@@ -1693,7 +1733,7 @@ class Brain:
             if v in ("click", "double", "drag") or (v in ("hold", "release") and a.get("key") in ("mouse", "all")):
                 blind = self._table_blind()
             elif (focus_key or (v == "type" and any(c in a["text"] for c in " \n\r"))) and not targets:
-                blind = "the focused element is unknown"  # as the gate words it
+                blind = UNKNOWN_FOCUS  # as the gate words it
         # Planned state after this line.
         if v in ("move", "click", "double", "scroll") and "x" in a:
             self._pointer_at = (a["x"], a["y"])
@@ -2433,11 +2473,10 @@ class Brain:
                 f"{cmd.as_written} refused: move the pointer to the start point first (move X Y), then hold mouse."
             )
         else:
+            assessed = await self._with_fresh_focus(cmd, frame, await assessment, plan)
             verdict = await self._finalize(
                 cmd,
-                self._blind_commit_verdict(
-                    cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, await assessment), sends)
-                ),
+                self._blind_commit_verdict(cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, assessed), sends)),
             )
         timing.extra["verdict"] = verdict.action
         if cmd.verb in ("type", "el_type"):
@@ -2461,6 +2500,7 @@ class Brain:
                 )
                 self._log("resend_refused", line=cmd.verb, turn=self._turn_no)
             timing.dispatched_t = self.clock.now()
+            timing.extra["reason"] = verdict.reason  # the server names it in the task's note and log
             self._note_element(cmd, f"denied: {verdict.reason}")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
