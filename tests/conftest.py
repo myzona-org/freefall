@@ -136,6 +136,18 @@ def _no_installed_freefall_app(tmp_path_factory: pytest.TempPathFactory, monkeyp
 
 
 @pytest.fixture(autouse=True)
+def _short_fresh_focus_wait(monkeypatch: pytest.MonkeyPatch):
+    """A Return or Space that would ask only because the focused element is
+    unknown waits FRESH_FOCUS_WAIT_S (2.5 s) for the client's focus report
+    before it asks. The tests that end on that confirmation send no report,
+    so the wait is cut to a fraction; tests of the re-check itself send
+    their report inside it (tests/test_fresh_focus_recheck.py)."""
+    from freefall.server import dispatch
+
+    monkeypatch.setattr(dispatch, "FRESH_FOCUS_WAIT_S", 0.3)
+
+
+@pytest.fixture(autouse=True)
 def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     import brain_host
 
